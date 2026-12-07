@@ -1,59 +1,42 @@
 package tdynamos.usbtoblhid
 
 import android.Manifest
-import android.app.Activity
 import android.bluetooth.BluetoothAdapter
 import android.content.Intent
-import android.content.pm.PackageManager
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.IntentFilter
 import android.os.Build
 import android.os.Bundle
 import android.hardware.input.InputManager
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.app.ActivityCompat
 import tdynamos.usbtoblhid.databinding.ActivityMainBinding
-import kotlinx.coroutines.DelicateCoroutinesApi
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.GlobalScope
-import kotlinx.coroutines.launch
 
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
-import kotlin.math.roundToInt
 
 import android.util.Log;
 
 
 
-@OptIn(DelicateCoroutinesApi::class)
 class MainActivity : AppCompatActivity(), HidUtils.ConnectionStateChangeListener {
     private lateinit var binding: ActivityMainBinding
-    private var lastMouseX: Float? = null
-    private var lastMouseY: Float? = null
-    private var pointerCaptured = false
-    private val scrollScale = 3
     private lateinit var inputManager: InputManager
-
-    var bluetoothPermission = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-        if (it.resultCode == Activity.RESULT_OK) {
-            if (isEnableBluetooth()) {
-                showToast(R.string.toast_bluetooth_on)
-            } else {
-                showToast(R.string.toast_bluetooth_off)
-            }
-        }
+    private var fallbackInputUsed = false
+    private val statusReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) = renderStatus()
     }
-
-    var discoverPermission = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-        if (it.resultCode == 120) {
-            start()
-        }
+    private val bluetoothPermission = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        if (isEnableBluetooth()) start() else showToast(R.string.toast_bluetooth_off)
     }
-    var connectPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
-        if (!it) {
-            showToast(R.string.toast_permission)
-        }
+    private val discoverPermission = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { }
+    private val connectPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        if (it) ensureBluetooth() else showToast(R.string.toast_permission)
+    }
+    private val advertisePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        if (it) discover() else showToast(R.string.toast_permission)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -62,19 +45,21 @@ class MainActivity : AppCompatActivity(), HidUtils.ConnectionStateChangeListener
         setContentView(binding.root)
 
         inputManager = getSystemService(InputManager::class.java)
-        inputManager.registerInputDeviceListener(inputDeviceListener, null)
 
         binding.root.isFocusableInTouchMode = true
         binding.root.requestFocus()
         
 
-        if (Build.VERSION.SDK_INT >= 31 && !hasPermission(Manifest.permission.BLUETOOTH_CONNECT)) {
-            connectPermission.launch(Manifest.permission.BLUETOOTH_CONNECT)
-        } else if (!isEnableBluetooth()) {
-            bluetoothPermission.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
-        } else {
-            discoverPermission.launch(Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE))
+        binding.btnStart.setOnClickListener { ensureBluetooth() }
+        binding.btnStop.setOnClickListener {
+            stopService(Intent(this, HidBridgeService::class.java))
         }
+        binding.btnPair.setOnClickListener {
+            if (Build.VERSION.SDK_INT >= 31 && !hasPermission(Manifest.permission.BLUETOOTH_ADVERTISE)) {
+                advertisePermission.launch(Manifest.permission.BLUETOOTH_ADVERTISE)
+            } else discover()
+        }
+        if (!HidBridgeService.running) ensureBluetooth()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             binding.root.setOnCapturedPointerListener { _, event ->
@@ -95,6 +80,11 @@ class MainActivity : AppCompatActivity(), HidUtils.ConnectionStateChangeListener
     override fun onPause() {
         super.onPause()
         inputManager.unregisterInputDeviceListener(inputDeviceListener)
+        binding.root.releasePointerCapture()
+        if (fallbackInputUsed) {
+            HidConsts.releaseAll()
+            fallbackInputUsed = false
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -104,33 +94,62 @@ class MainActivity : AppCompatActivity(), HidUtils.ConnectionStateChangeListener
         }
     }
 
-    private fun start() {
-        HidUtils.registerApp(applicationContext)
-        HidConsts.reporters(applicationContext)
+    override fun onStart() {
+        super.onStart()
         HidUtils.connectionStateChangeListener = this
+        registerReceiver(statusReceiver, IntentFilter(HidBridgeService.ACTION_STATUS))
+        renderStatus()
     }
 
-
-    override fun onConnecting() {
+    override fun onStop() {
+        unregisterReceiver(statusReceiver)
+        if (HidUtils.connectionStateChangeListener === this) HidUtils.connectionStateChangeListener = null
+        super.onStop()
     }
 
-    override fun onConnected() {
-        if (Build.VERSION.SDK_INT >= 31 && ActivityCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+    private fun ensureBluetooth() {
+        if (Build.VERSION.SDK_INT >= 31 && !hasPermission(Manifest.permission.BLUETOOTH_CONNECT)) {
+            connectPermission.launch(Manifest.permission.BLUETOOTH_CONNECT)
+        } else if (!isEnableBluetooth()) {
+            bluetoothPermission.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+        } else start()
+    }
+
+    private fun discover() {
+        if (!hasBluetoothPermission() || !isEnableBluetooth()) {
+            showToast(R.string.toast_bluetooth_off)
             return
         }
-        GlobalScope.launch(Dispatchers.Main) {
-            binding.tvConnectStatus.text = "${getString(R.string.connected)} : ${HidUtils.mDevice!!.name}"
-        }
-
+        start()
+        discoverPermission.launch(Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE))
     }
 
-    override fun onDisConnected() {
-        GlobalScope.launch(Dispatchers.Main) {
-            binding.tvConnectStatus.text = getString(R.string.ununited)
-        }
+    private fun hasBluetoothPermission() = Build.VERSION.SDK_INT < 31 ||
+        hasPermission(Manifest.permission.BLUETOOTH_CONNECT)
 
+    private fun start() {
+        startForegroundService(Intent(this, HidBridgeService::class.java))
     }
 
+    private fun renderStatus() {
+        binding.tvConnectStatus.text = when {
+            !HidBridgeService.running -> getString(R.string.bridge_stopped)
+            HidUtils.isConnected() && hasBluetoothPermission() -> {
+                val name = try {
+                    HidUtils.mDevice?.name ?: getString(R.string.bluetooth_host)
+                } catch (_: SecurityException) {
+                    getString(R.string.bluetooth_host)
+                }
+                "${getString(R.string.connected)} : $name"
+            }
+            else -> getString(R.string.ununited)
+        }
+        binding.tvInputStatus.text = HidBridgeService.inputStatus
+    }
+
+    override fun onConnecting() { runOnUiThread { renderStatus() } }
+    override fun onConnected() { runOnUiThread { renderStatus() } }
+    override fun onDisConnected() { runOnUiThread { renderStatus() } }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (!HidUtils.isConnected()) {
@@ -151,6 +170,8 @@ class MainActivity : AppCompatActivity(), HidUtils.ConnectionStateChangeListener
 
         // Ignore repeats; multi-key presses will be tracked in the buffer
         if (event.repeatCount > 0) return true
+
+        fallbackInputUsed = true
 
         // Handle modifier keys first
         val modifierMask = InputHidMapper.keyCodeToModifierMask(event.keyCode)
@@ -175,6 +196,7 @@ class MainActivity : AppCompatActivity(), HidUtils.ConnectionStateChangeListener
     }
 
     private fun handleCapturedPointer(event: MotionEvent): Boolean {
+        fallbackInputUsed = true
 
         // Current button states
         val bs = event.buttonState

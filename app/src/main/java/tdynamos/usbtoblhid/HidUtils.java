@@ -1,99 +1,125 @@
 package tdynamos.usbtoblhid;
 
-import android.annotation.SuppressLint;
-import android.bluetooth.BluetoothAdapter;
-import android.bluetooth.BluetoothDevice;
-import android.bluetooth.BluetoothHidDevice;
-import android.bluetooth.BluetoothHidDeviceAppSdpSettings;
-import android.bluetooth.BluetoothProfile;
+import android.Manifest;
+import android.bluetooth.*;
+import android.content.pm.PackageManager;
+import android.os.Build;
 import android.content.Context;
 import android.util.Log;
 
-import java.util.concurrent.Executors;
-
 public class HidUtils {
     public static final String TAG = "Hid-Utils";
-    public static boolean _connected = false;
-    public static boolean isRegister = false;
-    public static ConnectionStateChangeListener connectionStateChangeListener;
-
-    static BluetoothProfile bluetoothProfile;
-    static BluetoothDevice mDevice;
-    static BluetoothHidDevice mHidDevice;
+    public static volatile boolean _connected;
+    public static volatile boolean isRegister;
+    public static volatile ConnectionStateChangeListener connectionStateChangeListener;
+    static volatile BluetoothDevice mDevice;
+    static volatile BluetoothHidDevice mHidDevice;
+    private static BluetoothAdapter adapter;
+    private static boolean active;
+    private static boolean registrationPending;
+    private static int generation;
 
     public interface ConnectionStateChangeListener {
         void onConnecting();
-
         void onConnected();
-
         void onDisConnected();
     }
 
+    // Called only from the service/main thread. Reopening an activity cannot register twice.
     public static void registerApp(Context context) {
-        if (!isRegister) {
-            BluetoothAdapter bluetoothAdapter = BluetoothAdapter.getDefaultAdapter();
-            bluetoothAdapter.setName("USBtoBLHid");
-            bluetoothAdapter.getProfileProxy(context, mProfileServiceListener, BluetoothProfile.HID_DEVICE);
+        if (active) {
+            if (!isRegister && !registrationPending && mHidDevice != null) registerHid(context, generation);
+            return;
         }
-    }
-
-    public static boolean isConnected() {
-        return HidUtils._connected;
-    }
-
-    private static void isConnected(boolean _connected) {
-        HidUtils._connected = _connected;
-    }
-
-    public static BluetoothProfile.ServiceListener mProfileServiceListener = new BluetoothProfile.ServiceListener() {
-        @Override
-        public void onServiceDisconnected(int profile) {
-            Log.e(TAG, "hid onServiceDisconnected");
-            if (profile == BluetoothProfile.HID_DEVICE) {
-                mHidDevice.unregisterApp();
-            }
-        }
-
-        @SuppressLint("NewApi")
-        @Override
-        public void onServiceConnected(int profile, BluetoothProfile proxy) {
-            Log.e(TAG, "hid onServiceConnected");
-            bluetoothProfile = proxy;
-            if (profile == BluetoothProfile.HID_DEVICE) {
+        BluetoothManager manager = context.getSystemService(BluetoothManager.class);
+        adapter = manager.getAdapter();
+        if (adapter == null || !adapter.isEnabled()) return;
+        active = true;
+        final int session = ++generation;
+        final BluetoothAdapter sessionAdapter = adapter;
+        boolean requested = adapter.getProfileProxy(context, new BluetoothProfile.ServiceListener() {
+            @Override public void onServiceConnected(int profile, BluetoothProfile proxy) {
+                if (!active || session != generation) {
+                    sessionAdapter.closeProfileProxy(profile, proxy);
+                    return;
+                }
                 mHidDevice = (BluetoothHidDevice) proxy;
                 HidConsts.HidDevice = mHidDevice;
-                BluetoothHidDeviceAppSdpSettings sdp = new BluetoothHidDeviceAppSdpSettings(HidConsts.NAME, HidConsts.DESCRIPTION, HidConsts.PROVIDER, BluetoothHidDevice.SUBCLASS1_COMBO, HidConsts.Descriptor);
-                mHidDevice.registerApp(sdp, null, null, Executors.newCachedThreadPool(), mCallback);
+                registerHid(context, session);
             }
-        }
-    };
-    public static final BluetoothHidDevice.Callback mCallback = new BluetoothHidDevice.Callback() {
-        @Override
-        public void onAppStatusChanged(BluetoothDevice pluggedDevice, boolean registered) {
-            Log.e(TAG, "onAppStatusChanged: " + registered);
-            isRegister = registered;
-        }
+            @Override public void onServiceDisconnected(int profile) {
+                if (session != generation) return;
+                // The binder is already gone: do not call unregisterApp() on it.
+                mHidDevice = null;
+                HidConsts.HidDevice = null;
+                isRegister = false;
+                registrationPending = false;
+                clearConnection();
+            }
+        }, BluetoothProfile.HID_DEVICE);
+        if (!requested) active = false;
+    }
 
-        @Override
-        public void onConnectionStateChanged(BluetoothDevice device, int state) {
-            Log.e(TAG, "onConnectionStateChanged:" + state);
-            if (state == BluetoothProfile.STATE_DISCONNECTED) {
-                HidUtils.isConnected(false);
-                if (connectionStateChangeListener != null) {
-                    connectionStateChangeListener.onDisConnected();
-                    mDevice = null;
-                }
-            } else if (state == BluetoothProfile.STATE_CONNECTED) {
-                HidUtils.isConnected(true);
-                mDevice = device;
-                if (connectionStateChangeListener != null) {
-                    connectionStateChangeListener.onConnected();
-                }
-            } else if (state == BluetoothProfile.STATE_CONNECTING) {
-                if (connectionStateChangeListener != null) {
-                    connectionStateChangeListener.onConnecting();
-                }
-            }
+    private static void registerHid(Context context, int session) {
+        if (Build.VERSION.SDK_INT >= 31 && context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                != PackageManager.PERMISSION_GRANTED) {
+            registrationPending = false;
+            clearConnection();
+            return;
         }
-    };
+        registrationPending = true;
+        BluetoothHidDeviceAppSdpSettings sdp = new BluetoothHidDeviceAppSdpSettings(
+            HidConsts.NAME, HidConsts.DESCRIPTION, HidConsts.PROVIDER,
+            BluetoothHidDevice.SUBCLASS1_COMBO, HidConsts.Descriptor);
+        boolean registrationAccepted = mHidDevice.registerApp(sdp, null, null, context.getMainExecutor(),
+            new BluetoothHidDevice.Callback() {
+                @Override public void onAppStatusChanged(BluetoothDevice device, boolean registered) {
+                    if (session != generation) return;
+                    registrationPending = false;
+                    isRegister = registered;
+                    if (!registered) clearConnection();
+                }
+                @Override public void onConnectionStateChanged(BluetoothDevice device, int state) {
+                    if (session != generation) return;
+                    ConnectionStateChangeListener listener = connectionStateChangeListener;
+                    if (state == BluetoothProfile.STATE_CONNECTED) {
+                        mDevice = device;
+                        _connected = true;
+                        HidConsts.releaseAll();
+                        if (listener != null) listener.onConnected();
+                    } else if (state == BluetoothProfile.STATE_DISCONNECTED) {
+                        clearConnection();
+                    } else if (state == BluetoothProfile.STATE_CONNECTING && listener != null) {
+                        listener.onConnecting();
+                    }
+                }
+            });
+        if (!registrationAccepted) registrationPending = false;
+    }
+
+    public static boolean isConnected() { return _connected; }
+
+    private static void clearConnection() {
+        _connected = false;
+        mDevice = null;
+        HidConsts.clearReports();
+        ConnectionStateChangeListener listener = connectionStateChangeListener;
+        if (listener != null) listener.onDisConnected();
+    }
+
+    public static void unregisterApp() {
+        active = false;
+        generation++;
+        BluetoothHidDevice hid = mHidDevice;
+        mHidDevice = null;
+        HidConsts.HidDevice = null;
+        isRegister = false;
+        registrationPending = false;
+        clearConnection();
+        if (hid != null && adapter != null) {
+            try { hid.unregisterApp(); }
+            catch (SecurityException e) { Log.w(TAG, "Bluetooth permission revoked", e); }
+            finally { adapter.closeProfileProxy(BluetoothProfile.HID_DEVICE, hid); }
+        }
+    }
 }

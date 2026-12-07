@@ -1,6 +1,6 @@
 <resources>
     <string name="app_name">USBtoBLHid</string>
-    <string name="ununited">Connect to \"USBtoBLHid\".</string>
+    <string name="ununited">Waiting for a Bluetooth host. Use Pair new device if needed.</string>
     <string name="connected">The device is connected</string>
     <string name="mouse_left">LEFT</string>
     <string name="mouse_right">RIGHT</string>
@@ -9,4 +9,17 @@
     <string name="toast_bluetooth_on">Bluetooth is on.</string>
     <string name="toast_bluetooth_off">Bluetooth is off.</string>
     <string name="toast_permission">Please enable the permission.</string>
+    <string name="start_bridge">Start / retry USB</string>
+    <string name="stop_bridge">Stop bridge</string>
+    <string name="pair_host">Pair new device</string>
+    <string name="bridge_channel">USB Bluetooth bridge</string>
+    <string name="bridge_notification">Bridge active. Tap to open or Stop to release USB devices.</string>
+    <string name="bridge_stopped">Bridge stopped. Tap Start to connect.</string>
+    <string name="bluetooth_host">Bluetooth host</string>
+    <string name="usb_reading">Reading %1$d USB HID interface(s). Background input active.</string>
+    <string name="usb_mouse_wheel">Mouse wheel enabled.</string>
+    <string name="usb_mouse_basic">A mouse has no supported wheel report; basic movement and buttons remain available.</string>
+    <string name="usb_partial">Some USB interfaces could not be opened.</string>
+    <string name="usb_permission">Allow USB access to enable input with the screen off.</string>
+    <string name="usb_unavailable">No supported USB input active. Allow USB access, reconnect a boot-compatible keyboard/mouse, then tap Start / retry USB. Other input only works while this screen has focus.</string>
 </resources>

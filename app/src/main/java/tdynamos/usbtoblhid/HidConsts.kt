@@ -1,56 +1,104 @@
 package tdynamos.usbtoblhid
 
 import android.bluetooth.BluetoothHidDevice
-import android.content.Context
-import android.os.Handler
-import android.text.TextUtils
 import java.util.*
-import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.ArrayBlockingQueue
 import kotlin.experimental.and
 import kotlin.experimental.inv
 import kotlin.experimental.or
 
-import android.util.Log;
 
 object HidConsts {
     const val TAG = "u-HidConsts"
-    const val NAME = "BS-HID-Peripheral"
-    const val DESCRIPTION = "fac"
-    const val PROVIDER = "funny"
+    const val NAME = "USBtoBLHid"
+    const val DESCRIPTION = "USB keyboard and mouse bridge"
+    const val PROVIDER = "USBtoBLHid"
 
-    @JvmField
+    @Volatile @JvmField
     var HidDevice: BluetoothHidDevice? = null
 
-    private var handler: Handler? = null
-    private val inputReportQueue: Queue<HidReport> = ConcurrentLinkedQueue()
+    private var reporter: Timer? = null
+    private val inputReportQueue = ArrayBlockingQueue<HidReport>(512)
 
     private fun addInputReport(inputReport: HidReport?) {
-        if (inputReport != null) {
-            inputReportQueue.offer(inputReport)
+        synchronized(HidConsts::class.java) {
+            if (!HidUtils.isConnected() || reporter == null || inputReport == null) return
+            val snapshot = HidReport(inputReport.deviceType, inputReport.ReportId, inputReport.ReportData.copyOf())
+            if (!inputReportQueue.offer(snapshot)) {
+                // Never retain an unbounded backlog or lose a key-up after a flood of motion.
+                inputReportQueue.clear()
+                inputReportQueue.offer(HidReport(HidReport.DeviceType.Keyboard, 2, ByteArray(8)))
+                inputReportQueue.offer(HidReport(HidReport.DeviceType.Mouse, 1, ByteArray(4)))
+                inputReportQueue.offer(snapshot)
+            }
         }
     }
 
-    var scheperoid: Long = 5
-    fun reporters(context: Context) {
-        handler = Handler(context.mainLooper)
-        Timer().scheduleAtFixedRate(object : TimerTask() {
-            override fun run() {
-                val report = inputReportQueue.poll()
-                if (report != null && HidUtils.isConnected()) {
-                    postReport(report)
-                }
-
+    fun reporters() {
+        synchronized(HidConsts::class.java) {
+            if (reporter != null) return
+            reporter = Timer("hid-reports", true).apply {
+                scheduleAtFixedRate(object : TimerTask() {
+                    override fun run() {
+                        synchronized(HidConsts::class.java) {
+                            // Drain bursts from high-poll-rate USB mice without seconds of lag.
+                            repeat(16) {
+                                val report = inputReportQueue.poll() ?: return
+                                if (HidUtils.isConnected()) postReport(report)
+                            }
+                        }
+                    }
+                }, 0, 5)
             }
-        }, 0, scheperoid)
+        }
+    }
+
+    fun stopReporters() {
+        synchronized(HidConsts::class.java) {
+            releaseAll()
+            // Send releases before closing the Bluetooth proxy.
+            while (inputReportQueue.isNotEmpty()) {
+                val report = inputReportQueue.poll() ?: break
+                if (HidUtils.isConnected()) postReport(report)
+            }
+            reporter?.cancel()
+            reporter = null
+            clearReports()
+        }
+    }
+
+    @JvmStatic
+    fun clearReports() {
+        synchronized(HidConsts::class.java) {
+            inputReportQueue.clear()
+            ModifierByte = 0
+            keyBuffer.fill(0)
+        }
+    }
+
+    @JvmStatic
+    fun releaseAll() {
+        synchronized(HidConsts::class.java) {
+            clearReports()
+            addInputReport(HidReport(HidReport.DeviceType.Keyboard, 2, ByteArray(8)))
+            addInputReport(HidReport(HidReport.DeviceType.Mouse, 1, ByteArray(4)))
+        }
+    }
+
+    fun sendBootReport(protocol: Int, data: ByteArray) {
+        addInputReport(HidReport(if (protocol == 1) HidReport.DeviceType.Keyboard else HidReport.DeviceType.Mouse,
+            if (protocol == 1) 2 else 1, data))
     }
 
     private fun postReport(report: HidReport) {
         HidReport.SendState = HidReport.State.Sending
-        val ret = HidDevice!!.sendReport(HidUtils.mDevice, report.ReportId.toInt(), report.ReportData)
-        if (!ret) {
+        val device = HidUtils.mDevice ?: return
+        val hid = HidDevice ?: return
+        try {
+            HidReport.SendState = if (hid.sendReport(device, report.ReportId.toInt(), report.ReportData))
+                HidReport.State.Sended else HidReport.State.Failded
+        } catch (_: SecurityException) {
             HidReport.SendState = HidReport.State.Failded
-        } else {
-            HidReport.SendState = HidReport.State.Sended
         }
     }
 
@@ -59,44 +107,11 @@ object HidConsts {
         addInputReport(report)
     }
 
-    private val MouseReport = HidReport(HidReport.DeviceType.Mouse, 0x01.toByte(), byteArrayOf(0, 0, 0, 0))
     fun mouseMove(dx: Float, dy: Float, wheel: Float, leftButton: Boolean, rightButton: Boolean, middleButton: Boolean) {
-        var dx = dx.toInt()
-        var dy = dy.toInt()
-        var wheel = wheel.toInt()
-
-        val b1 = leftButton
-        val b2 = rightButton
-        val b3 = middleButton
-
-        // Log.i("MDEBUG", "$dx, $dy, $wheel $b1 $b2 $b3")
-
-
-        if (dx > 127) dx = 127
-        if (dx < -127) dx = -127
-        if (dy > 127) dy = 127
-        if (dy < -127) dy = -127
-        if (wheel > 127) wheel = 127
-        if (wheel < -127) wheel = -127
-        if (leftButton) {
-            MouseReport.ReportData[0] = MouseReport.ReportData[0] or 1
-        } else {
-            MouseReport.ReportData[0] = (MouseReport.ReportData[0] and 1.inv()).toByte()
-        }
-        if (rightButton) {
-            MouseReport.ReportData[0] = MouseReport.ReportData[0] or 2
-        } else {
-            MouseReport.ReportData[0] = (MouseReport.ReportData[0] and 2.inv()).toByte()
-        }
-        if (middleButton) {
-            MouseReport.ReportData[0] = MouseReport.ReportData[0] or 4
-        } else {
-            MouseReport.ReportData[0] = (MouseReport.ReportData[0] and 4.inv()).toByte()
-        }
-        MouseReport.ReportData[1] = dx.toByte()
-        MouseReport.ReportData[2] = dy.toByte()
-        MouseReport.ReportData[3] = wheel.toByte()
-        addInputReport(MouseReport)
+        val buttons = (if (leftButton) 1 else 0) or
+            (if (rightButton) 2 else 0) or (if (middleButton) 4 else 0)
+        sendMouseReport(byteArrayOf(buttons.toByte(), dx.toInt().coerceIn(-127, 127).toByte(),
+            dy.toInt().coerceIn(-127, 127).toByte(), wheel.toInt().coerceIn(-127, 127).toByte()))
     }
 
     private var ModifierByte: Byte = 0
@@ -105,6 +120,7 @@ object HidConsts {
 
 
     private fun addKey(key: Byte) {
+        if (keyBuffer.contains(key)) return
         for (i in keyBuffer.indices) {
             if (keyBuffer[i] == 0.toByte()) {
                 keyBuffer[i] = key
@@ -143,7 +159,7 @@ object HidConsts {
         synchronized(HidConsts::class.java) {
 
             if (usageStr.startsWith("M")) {
-                val mod = modifierDown(
+                modifierDown(
                     usageStr.removePrefix("M").toInt().toByte()
                 )
                 sendFullKeyReport()
